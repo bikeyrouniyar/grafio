@@ -1,0 +1,14 @@
+version: '3.8'
+services:
+  grafio:
+    build: .
+    ports:
+      - "9742:9742"
+    volumes:
+      - grafio-data:/data
+      # Mount your repos here (read-only)
+      # - /path/to/repos:/repos:ro
+    restart: unless-stopped
+
+volumes:
+  grafio-data:

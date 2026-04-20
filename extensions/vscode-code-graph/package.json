@@ -1,0 +1,143 @@
+{
+  "name": "code-graph-assistant",
+  "displayName": "Code Graph Assistant",
+  "description": "AI code assistant powered by a structural code knowledge graph",
+  "version": "0.1.0",
+  "publisher": "trellis",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Machine Learning"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "codeGraph.askAboutCode",
+        "title": "Ask Code Graph",
+        "category": "Code Graph"
+      },
+      {
+        "command": "codeGraph.explainFlow",
+        "title": "Explain Flow",
+        "category": "Code Graph"
+      },
+      {
+        "command": "codeGraph.impactAnalysis",
+        "title": "Impact Analysis",
+        "category": "Code Graph"
+      },
+      {
+        "command": "codeGraph.openChat",
+        "title": "Open Chat Panel",
+        "category": "Code Graph"
+      },
+      {
+        "command": "codeGraph.openGraphExplorer",
+        "title": "Open Graph Explorer",
+        "category": "Code Graph"
+      },
+      {
+        "command": "codeGraph.indexWorkspace",
+        "title": "Index Workspace",
+        "category": "Code Graph"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "codeGraph.askAboutCode",
+          "group": "codeGraph"
+        },
+        {
+          "command": "codeGraph.explainFlow",
+          "group": "codeGraph"
+        },
+        {
+          "command": "codeGraph.impactAnalysis",
+          "group": "codeGraph"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "codeGraphExplorer",
+          "title": "Code Graph",
+          "icon": "resources/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "codeGraphExplorer": [
+        {
+          "type": "webview",
+          "id": "codeGraph.chatPanel",
+          "name": "Chat"
+        },
+        {
+          "type": "webview",
+          "id": "codeGraph.graphExplorer",
+          "name": "Graph"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Code Graph Assistant",
+      "properties": {
+        "codeGraph.serverUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:9742",
+          "description": "URL of the Grafio daemon"
+        },
+        "codeGraph.repoId": {
+          "type": "string",
+          "default": "",
+          "description": "Repository ID (defaults to workspace folder name)"
+        },
+        "codeGraph.autoIndex": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically index workspace on open"
+        },
+        "codeGraph.llmProvider": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "openai",
+            "ollama"
+          ],
+          "default": "claude",
+          "description": "LLM provider for chat responses"
+        },
+        "codeGraph.llmApiKey": {
+          "type": "string",
+          "default": "",
+          "description": "API key for the LLM provider"
+        },
+        "codeGraph.llmModel": {
+          "type": "string",
+          "default": "claude-sonnet-4-20250514",
+          "description": "Model to use for chat responses"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "lint": "eslint src --ext ts",
+    "package": "npx @vscode/vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.8.0"
+  }
+}
