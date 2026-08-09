@@ -9,6 +9,8 @@ import {
 import { spawn } from "node:child_process";
 import { GrafioClient } from "./client.js";
 import { runFind } from "./find.js";
+import { deferToGrepMessage } from "./routing.js";
+import { cacheGet, cacheInvalidateRepo, cacheSet, isCacheable } from "./responseCache.js";
 import {
   formatContextResponse,
   formatImpactResponse,
@@ -27,10 +29,58 @@ const server = new Server(
   { capabilities: { tools: {} } }
 );
 
+// Mode flag: GRAFIO_MODE controls which tools are exposed to the model.
+//
+//   default       — all 8 tools (legacy behavior; what previous users have)
+//   narration     — pared-down surface for use with `grafio narrate`. Hides
+//                   tools that invite per-question exploration (discover,
+//                   read, node, find) because the CLAUDE.md / GRAFIO_MAP.md
+//                   already answers most architectural questions for free
+//                   on every turn. Keeps:
+//                     - code_graph_impact (the one structural answer the
+//                       map can't precompute — depends on the question)
+//                     - code_graph_search (symbol disambiguation)
+//                     - code_graph_status (operational)
+//                     - code_graph_update (operational)
+//                   Removing the others drops the always-loaded description
+//                   budget AND prevents the model from making unnecessary
+//                   tool calls — exactly the two cost levers we control.
+//
+// We resolve this once at startup. Clients (Claude Code) cache the tool
+// list per session, so a mid-session env change won't take effect until
+// the daemon restarts.
+const GRAFIO_MODE = (process.env.GRAFIO_MODE ?? "default").toLowerCase();
+const NARRATION_KEEP = new Set([
+  "code_graph_impact",
+  "code_graph_search",
+  "code_graph_status",
+  "code_graph_update",
+]);
+const EXPOSED_TOOLS =
+  GRAFIO_MODE === "narration"
+    ? TOOLS.filter((t) => NARRATION_KEEP.has(t.name))
+    : TOOLS;
+
+if (GRAFIO_MODE === "narration") {
+  console.error(
+    `[grafio-mcp] GRAFIO_MODE=narration — exposing ${EXPOSED_TOOLS.length}/${TOOLS.length} ` +
+      `tools (${[...NARRATION_KEEP].join(", ")}). ` +
+      `Make sure GRAFIO_MAP.md is referenced from your CLAUDE.md.`
+  );
+}
+
 // List tools handler
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: TOOLS,
+  tools: EXPOSED_TOOLS,
 }));
+
+// Wrap a successful text result: cache it (when cacheable) and return the MCP
+// response shape. Keeping this in one place ensures every tool benefits from
+// the cache without touching its case body.
+function cacheAndRespond(name: string, args: Record<string, unknown>, text: string) {
+  if (isCacheable(name)) cacheSet(name, args, text);
+  return { content: [{ type: "text" as const, text }] };
+}
 
 // Call tool handler
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -43,6 +93,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     };
   }
 
+  // Cache fast-path. Same (tool, args) within the 5-minute TTL returns the
+  // exact same bytes — which also lets Anthropic's prompt cache hit on the
+  // next turn. Two caches stack here. cacheGet also performs an async
+  // freshness check against the daemon (1-sec mini-cached) so file edits
+  // picked up by the watcher transparently invalidate stale entries.
+  if (isCacheable(name)) {
+    const cached = await cacheGet(client, name, args);
+    if (cached !== undefined) {
+      return { content: [{ type: "text", text: cached }] };
+    }
+  }
+
   try {
     switch (name) {
       case "code_graph_find": {
@@ -53,7 +115,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           line: args.line as number | undefined,
           maxNodes: args.maxNodes as number | undefined,
         });
-        return { content: [{ type: "text", text }] };
+        return cacheAndRespond(name, args, text);
       }
 
       case "code_graph_discover":
@@ -62,23 +124,25 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           (args.bodyPreview as "none" | "tight" | undefined) ?? "none";
         // "tight" mode: fetch in code mode with tight budget; formatter will prune to short bodies only.
         const detail: "signatures" | "code" = bodyPreview === "tight" ? "code" : "signatures";
+        // Lowered defaults (was 2000 / 1500). With sibling enrichment off,
+        // gutter stripped, and the duplicate summary block removed, the
+        // assembler produces ~3-4x more compact bundles — so the budget can
+        // shrink without losing answers. Callers can still override.
         const budget =
           (args.maxTokenBudget as number | undefined) ??
-          (bodyPreview === "tight" ? 2000 : 1500);
+          (bodyPreview === "tight" ? 800 : 500);
         const result = await client.contextQuery({
           repo_id: args.repoId as string,
           file_path: args.filePath as string,
           cursor_line: args.line as number,
           query: args.query as string,
           options: {
-            max_nodes: (args.maxNodes as number | undefined) ?? 8,
+            max_nodes: (args.maxNodes as number | undefined) ?? 4,
             max_token_budget: budget,
             detail,
           },
         });
-        return {
-          content: [{ type: "text", text: formatContextResponse(result, detail, bodyPreview) }],
-        };
+        return cacheAndRespond(name, args, formatContextResponse(result, detail, bodyPreview));
       }
 
       case "code_graph_read": {
@@ -95,9 +159,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             detail,
           },
         });
-        return {
-          content: [{ type: "text", text: formatContextResponse(result, detail) }],
-        };
+        return cacheAndRespond(name, args, formatContextResponse(result, detail));
       }
 
       case "code_graph_impact": {
@@ -106,33 +168,31 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           file_path: args.filePath as string | undefined,
           line: args.line as number | undefined,
           symbol: args.symbol as string | undefined,
-          depth: (args.depth as number | undefined) ?? 1,
+          depth: (args.depth as number | undefined) ?? 2,
         });
-        return {
-          content: [{ type: "text", text: formatImpactResponse(result) }],
-        };
+        return cacheAndRespond(name, args, formatImpactResponse(result));
       }
 
       case "code_graph_search": {
+        // Literal gate: symbol search can't find string/log/config literals.
+        const defer = deferToGrepMessage(args.query as string);
+        if (defer) return cacheAndRespond(name, args, defer);
         const result = await client.graphSearch({
           repo_id: args.repoId as string,
           query: args.query as string,
           kinds: args.kinds as string[] | undefined,
           limit: args.limit as number | undefined,
         });
-        return {
-          content: [{ type: "text", text: formatSearchResponse(result, args.repoId as string) }],
-        };
+        return cacheAndRespond(name, args, formatSearchResponse(result));
       }
 
       case "code_graph_node": {
         const result = await client.graphNodeDetail(args.nodeId as number);
-        return {
-          content: [{ type: "text", text: formatNodeResponse(result) }],
-        };
+        return cacheAndRespond(name, args, formatNodeResponse(result));
       }
 
       case "code_graph_status": {
+        // Status is in NEVER_CACHE — short-circuits cacheAndRespond's set call.
         try {
           const status = await client.indexStatus(args.repoId as string);
           // If repo is registered but empty/idle and rootPath provided, start indexing
@@ -145,18 +205,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               repo_id: args.repoId as string,
               root_path: args.rootPath as string,
             });
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: "Repository was empty. Indexing started. Check status again shortly.",
-                },
-              ],
-            };
+            // A fresh index makes any prior cached results stale.
+            cacheInvalidateRepo(args.repoId as string);
+            return cacheAndRespond(
+              name,
+              args,
+              "Repository was empty. Indexing started. Check status again shortly."
+            );
           }
-          return {
-            content: [{ type: "text", text: formatStatusResponse(status) }],
-          };
+          return cacheAndRespond(name, args, formatStatusResponse(status));
         } catch {
           // Repo not registered at all, trigger indexing
           if (args.rootPath) {
@@ -164,23 +221,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               repo_id: args.repoId as string,
               root_path: args.rootPath as string,
             });
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: "Indexing started for repository. Check status again shortly.",
-                },
-              ],
-            };
+            cacheInvalidateRepo(args.repoId as string);
+            return cacheAndRespond(
+              name,
+              args,
+              "Indexing started for repository. Check status again shortly."
+            );
           }
-          return {
-            content: [
-              {
-                type: "text",
-                text: "Repository not indexed. Provide rootPath to start indexing.",
-              },
-            ],
-          };
+          return cacheAndRespond(
+            name,
+            args,
+            "Repository not indexed. Provide rootPath to start indexing."
+          );
         }
       }
 
@@ -189,16 +241,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           repo_id: args.repoId as string,
           changed_files: args.changedFiles as string[],
         });
-        return {
-          content: [
-            {
-              type: "text",
-              text:
-                `Updated ${result.files_processed} file(s): ` +
-                `${result.nodes_created} nodes, ${result.edges_created} edges re-indexed.`,
-            },
-          ],
-        };
+        // Files changed → drop every cached response for this repo so the
+        // next read sees fresh data.
+        cacheInvalidateRepo(args.repoId as string);
+        return cacheAndRespond(
+          name,
+          args,
+          `Updated ${result.files_processed} file(s): ` +
+            `${result.nodes_created} nodes, ${result.edges_created} edges re-indexed.`
+        );
       }
 
       default:

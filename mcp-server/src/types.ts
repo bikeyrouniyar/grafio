@@ -100,6 +100,9 @@ export interface ImpactedNode {
   end_line: number;
   impact_type: string;
   distance: number;
+  // "low" = surfaced via a name-match edge (a guess), not a resolved
+  // reference. Defaulted in the formatter for older daemons that omit it.
+  confidence?: string;
 }
 
 export interface ImpactAnalysisResponse {
@@ -107,6 +110,8 @@ export interface ImpactAnalysisResponse {
   impacted_nodes: ImpactedNode[];
   impact_paths: RelationshipPath[];
   summary: string;
+  // Callers dropped because the reverse-traversal cap was hit (high fan-in).
+  truncated?: number;
 }
 
 // --- Indexing ---

@@ -43,12 +43,20 @@ class TestLoadSnippet:
         assert snippet == ""
 
     @pytest.mark.asyncio
-    async def test_line_numbers_in_snippet(self, tmp_path):
+    async def test_line_numbers_opt_in(self, tmp_path):
+        # Line-number gutter is now opt-in (was a per-call token tax of ~320
+        # for an 8-node bundle, for info the formatter header already shows).
         f = tmp_path / "test.py"
         f.write_text("a\nb\nc\n")
-        snippet = await load_snippet("test.py", 1, 3, tmp_path, context_lines=0)
-        assert "   1 |" in snippet
-        assert "   3 |" in snippet
+        with_gutter = await load_snippet(
+            "test.py", 1, 3, tmp_path, context_lines=0, line_numbers=True
+        )
+        assert "   1 |" in with_gutter
+        assert "   3 |" in with_gutter
+
+        without_gutter = await load_snippet("test.py", 1, 3, tmp_path, context_lines=0)
+        assert without_gutter == "a\nb\nc"
+        assert "|" not in without_gutter
 
 
 def _make_scored(node_id, name, kind="function", distance_score=0.5, total_score=0.5,

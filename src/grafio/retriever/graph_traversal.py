@@ -167,15 +167,32 @@ async def traverse(
     return candidates
 
 
+# Above this many incoming CALLS, a node is a shared utility/hub. We still
+# report it as an impacted caller, but we don't expand THROUGH it — its own
+# callers are almost never a meaningful consequence of the original change,
+# and expanding explodes the result set. Mirrors the forward-traversal
+# fan-in skip in traverse().
+REVERSE_FANIN_LIMIT = 50
+
+
 async def traverse_reverse(
     db: Database,
     repo_id: str,
     target_id: int,
     max_depth: int = 3,
-) -> list[TraversalCandidate]:
-    """Reverse traversal — follow incoming edges only."""
+    max_candidates: int = 60,
+) -> tuple[list[TraversalCandidate], int]:
+    """Reverse traversal — follow incoming edges only.
+
+    Returns (candidates, truncated_count). BFS is level-order, so when the
+    cap is hit the dropped callers are always the farthest hops; direct
+    (depth-1) callers are never sacrificed. ``truncated_count`` is the number
+    of additional callers we declined to surface so the caller can signal
+    that the list is partial.
+    """
     visited: set[int] = {target_id}
     candidates: list[TraversalCandidate] = []
+    truncated = 0
     frontier: deque[tuple[int, int, list[tuple[str, int]]]] = deque(
         [(target_id, 0, [])]
     )
@@ -192,7 +209,7 @@ async def traverse_reverse(
                WHERE e.repo_id = ? AND e.dst_node_id = ?
                  AND e.kind IN (
                      'CALLS', 'IMPLEMENTS', 'USES_TYPE',
-                     'TESTS', 'CO_CHANGES'
+                     'TESTS', 'CO_CHANGES', 'HANDLES'
                  )
                ORDER BY e.weight DESC LIMIT 30""",
             (repo_id, node_id),
@@ -201,6 +218,13 @@ async def traverse_reverse(
         for edge in edges:
             caller_id = edge["src_node_id"]
             if caller_id in visited:
+                continue
+
+            if len(candidates) >= max_candidates:
+                # Count what we're skipping (deduped) so the response can say
+                # how much was dropped, then stop expanding.
+                visited.add(caller_id)
+                truncated += 1
                 continue
 
             caller = await db.fetchone(
@@ -219,6 +243,17 @@ async def traverse_reverse(
                     max_edge_confidence=edge["confidence"],
                 )
             )
+
+            # Don't expand through high-fan-in hubs — their callers aren't a
+            # meaningful consequence of the original change and blow up the set.
+            fan_in = await db.fetchone(
+                "SELECT COUNT(*) as cnt FROM edges"
+                " WHERE repo_id = ? AND dst_node_id = ? AND kind = 'CALLS'",
+                (repo_id, caller_id),
+            )
+            if fan_in and fan_in["cnt"] > REVERSE_FANIN_LIMIT:
+                continue
+
             frontier.append((caller_id, depth + 1, new_path))
 
-    return candidates
+    return candidates, truncated

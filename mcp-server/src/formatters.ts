@@ -5,13 +5,7 @@ import type {
   NodeDetailResponse,
 } from "./types.js";
 
-// Compact formatters. The output is read by an LLM, not a human, so we drop
-// markdown headers, decorative section dividers, and instructional essays in
-// favor of one fact per line. We keep:
-//   - all data fields (no information loss)
-//   - the load-bearing behavioral nudges (the short "use Read with offset+limit"
-//     and "use Grep for strings" hints — these prevent reflex full-file reads).
-// Everything else is encoding tax and gets removed.
+// Compact formatters: one fact per line, no instructional prose.
 
 const SHORT_BODY_MAX_LINES = 15;
 
@@ -26,20 +20,36 @@ export function formatContextResponse(
   lines.push(
     `anchor ${result.anchor.kind} ${result.anchor.fq_name} ${result.anchor.file_path}:${result.anchor.start_line}`
   );
-  if (result.high_level_summary) {
+  // Skip the summary line when it's just the anchor's fq_name (the new
+  // minimal default). The anchor line above already prints it. Only emit
+  // when a caller has put something substantive in the field.
+  if (
+    result.high_level_summary &&
+    result.high_level_summary !== result.anchor.fq_name
+  ) {
     lines.push(`summary: ${result.high_level_summary}`);
   }
 
   const nodeLines = result.nodes.length;
-  lines.push(`nodes (${nodeLines}, ~${result.stats.estimated_tokens} tok):`);
+  // Note: previously included `~${stats.estimated_tokens} tok` here. That
+  // number is a server-side status stat that varies subtly with file
+  // content; the model never acts on it, but it broke byte-exact prompt
+  // cache reuse across turns within a session — every call paid
+  // cache_creation instead of cache_read. Removed.
+  lines.push(`nodes (${nodeLines}):`);
   for (const node of result.nodes) {
     if (node.kind === "external") continue;
     const bodyLines = node.end_line - node.start_line + 1;
     const isShort = bodyLines <= SHORT_BODY_MAX_LINES;
     const showBody = bodyPreview === "tight" ? isShort : detail === "code";
 
+    // Header is now byte-deterministic: kind, fq_name, file:line range only.
+    // We used to append ` [${relevance_score.toFixed(2)}]` here, but the
+    // score is non-deterministic (uses datetime.now() in the git_recency
+    // term — see scorer.py) and the model never reads it. Dropping it
+    // makes the same query on the same code return byte-identical text
+    // across turns, which is what Anthropic's prompt cache needs to hit.
     let head = `${node.kind} ${node.fq_name} ${node.file_path}:${node.start_line}-${node.end_line}`;
-    if (node.relevance_score) head += ` [${node.relevance_score.toFixed(2)}]`;
     if (bodyPreview === "tight" && !isShort) head += ` (long ${bodyLines}L)`;
     lines.push(head);
 
@@ -75,17 +85,11 @@ export function formatContextResponse(
     }
   }
 
-  // Load-bearing nudge — short form. Without this the calling model often
-  // reflex-Reads the whole anchor file after a discover, which negates the
-  // point of getting line ranges.
+  // Load-bearing nudge — without this the model reflex-Reads the whole anchor
+  // file, defeating the point of returning line ranges.
   if (result.nodes.length > 0 && (detail === "signatures" || bodyPreview === "tight")) {
-    lines.push(
-      `next: use the pre-filled Read(...) calls on specific line ranges only; don't Read the full file. Strings/configs → Grep.`
-    );
+    lines.push(`next: Read with offset+limit on the ranges above; don't Read full files. Strings → Grep.`);
   }
-  lines.push(
-    `_${result.stats.query_time_ms}ms ${result.stats.total_candidates}cand ${result.stats.nodes_returned}ret_`
-  );
 
   return lines.join("\n");
 }
@@ -98,32 +102,62 @@ export function formatImpactResponse(result: ImpactAnalysisResponse): string {
   if (result.summary) lines.push(`summary: ${result.summary}`);
 
   if (result.impacted_nodes.length === 0) {
-    lines.push(`no impacted nodes — change appears isolated`);
+    lines.push(`complete: no impacted nodes — change is isolated, no further impact analysis needed.`);
     return lines.join("\n");
   }
 
   const isTest = (fp: string) =>
     fp.includes("/test/") || fp.includes("/tests/") || fp.includes("Test.");
-  const prod = result.impacted_nodes.filter((n) => !isTest(n.file_path));
-  const tests = result.impacted_nodes.filter((n) => isTest(n.file_path));
+  const isRoute = (n: { kind: string }) => n.kind === "route";
+  const routes = result.impacted_nodes.filter(isRoute);
+  const prod = result.impacted_nodes.filter(
+    (n) => !isTest(n.file_path) && !isRoute(n),
+  );
+  const tests = result.impacted_nodes.filter(
+    (n) => isTest(n.file_path) && !isRoute(n),
+  );
 
-  if (prod.length > 0) {
+  // Routes first — these are usually the answer the caller is after.
+  if (routes.length > 0) {
+    lines.push(`routes (${routes.length}):`);
+    for (const r of routes) {
+      // r.fq_name has the form "<file>:route:<METHOD>:<path>" — show clean form.
+      const m = r.fq_name.match(/route:([A-Z]+):(.+)$/);
+      const label = m ? `${m[1]} ${m[2]}` : r.fq_name;
+      lines.push(`  ${label}  ${r.file_path}:${r.start_line}`);
+    }
+  }
+
+  // Split prod callers by trust. A "low" confidence edge came from
+  // name-matching (a guess) during cross-file resolution, not a resolved
+  // reference — these are the false-positive risk and must be verified.
+  const isLowConf = (n: { confidence?: string }) => n.confidence === "low";
+  const verified = prod.filter((n) => !isLowConf(n));
+  const nameMatch = prod.filter(isLowConf);
+
+  const emitProd = (label: string, nodes: typeof prod) => {
+    if (nodes.length === 0) return;
     // Group by distance for at-a-glance hop ordering.
-    const byDist = new Map<number, typeof prod>();
-    for (const n of prod) {
+    const byDist = new Map<number, typeof nodes>();
+    for (const n of nodes) {
       const list = byDist.get(n.distance) ?? [];
       list.push(n);
       byDist.set(n.distance, list);
     }
-    lines.push(`prod (${prod.length}):`);
-    for (const [distance, nodes] of [...byDist.entries()].sort((a, b) => a[0] - b[0])) {
-      for (const node of nodes) {
+    lines.push(`${label} (${nodes.length}):`);
+    for (const [distance, group] of [...byDist.entries()].sort((a, b) => a[0] - b[0])) {
+      for (const node of group) {
         lines.push(
           `  ${node.fq_name} ${node.file_path}:${node.start_line} d=${distance} ${node.impact_type}`
         );
       }
     }
-  }
+  };
+
+  emitProd("prod", verified);
+  // Keep the low-confidence callers clearly separated and labelled so the
+  // model treats them as leads-to-verify, not facts.
+  emitProd("prod name-match — verify with Grep", nameMatch);
 
   if (tests.length > 0) {
     const byFile = new Map<string, typeof tests>();
@@ -141,15 +175,30 @@ export function formatImpactResponse(result: ImpactAnalysisResponse): string {
     }
   }
 
+  // High fan-in target: the list is partial. Tell the model so it doesn't
+  // treat the shown callers as exhaustive before a rename.
+  if (result.truncated && result.truncated > 0) {
+    lines.push(
+      `truncated: ${result.truncated} more callers not shown — target is high fan-in; narrow with code_graph_search or lower depth.`
+    );
+  }
+
+  // One trailing note only when there are name-match callers, so the model
+  // knows that group is a guess to confirm rather than a resolved fact.
+  if (nameMatch.length > 0) {
+    lines.push(
+      `note: "name-match" callers came from simple-name resolution (possible false positives) — confirm with Grep before relying on them.`
+    );
+  }
+
   return lines.join("\n");
 }
 
 export function formatSearchResponse(
   results: Record<string, unknown>[],
-  repoId?: string,
 ): string {
   if (results.length === 0) {
-    return `no matches — for string literals/log messages/config keys use Grep (Grafio doesn't index strings)`;
+    return `no matches`;
   }
 
   const lines: string[] = [];
@@ -163,12 +212,6 @@ export function formatSearchResponse(
     lines.push(row);
   }
 
-  // Load-bearing one-liner — replaces the prior multi-line essay. Without this
-  // the calling model often reads the whole file after a search match.
-  const repo = repoId ? `repoId="${repoId}", ` : "";
-  lines.push(
-    `next: for call graph → code_graph_discover(${repo}filePath, line, query); for body → Read with offset+limit; for strings → Grep. Don't reflex-Read full files.`
-  );
   return lines.join("\n");
 }
 
@@ -214,6 +257,10 @@ export function formatStatusResponse(result: IndexStatusResponse): string {
   if (result.progress) {
     const p = result.progress;
     lines.push(`progress: ${p.phase} ${p.files_processed}/${p.files_total} (${p.percentage.toFixed(1)}%)`);
+  }
+  // Done marker — when index is idle with content, no follow-up is useful.
+  if (result.status === "idle" && result.stats.node_count > 0 && !result.progress) {
+    lines.push(`complete: index is ready — proceed with code_graph_search/find/discover.`);
   }
   return lines.join("\n");
 }

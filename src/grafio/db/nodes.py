@@ -2,10 +2,98 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .connection import Database
+
+
+# ---------------------------------------------------------------------------
+# Search query tokenization
+# ---------------------------------------------------------------------------
+# The model often hands search prose like "SalesRevenue overview performance"
+# or "salesApi revenuePerformance api call" — sequences of identifier-like
+# words that aren't a single symbol name. The old SQL AND'd each word's LIKE
+# clause, so any phrase whose words didn't all co-occur in one symbol name
+# returned zero matches. We now OR-match across tokens and score by how many
+# matched, plus a bonus for whole-query substring hits. Result: graceful
+# degradation — narrow queries still rank their best matches first, broad
+# queries return a useful ranked list instead of nothing.
+
+# Stopwords are *only* words that essentially never appear inside an
+# identifier. Anything that COULD be a meaningful part of a symbol name
+# stays out of this set — even if it sometimes appears as LLM filler.
+# Examples that are NOT stopwords because they're common identifier
+# components: api (ApiClient), get (getUserById), find (findOrder),
+# show (showDialog), list (listOrders), call (callBackend), use
+# (useState), service (UserService). The OR + scoring model below
+# handles their occasional noise: real matches rank above generic ones
+# via the multi-token + whole-query bonus.
+_SEARCH_STOPWORDS = frozenset({
+    # Articles / copulas / prepositions / conjunctions
+    "a", "an", "the", "of", "in", "for", "and", "or", "is", "to", "on",
+    "from", "with", "by", "as", "at", "into", "onto",
+    # Question words
+    "how", "what", "where", "which", "who", "why", "does", "do", "did",
+    # Pronouns / demonstratives
+    "me", "my", "i", "this", "that", "these", "those", "it",
+    # Quantifiers
+    "all", "any", "some", "every",
+    # "Ask Claude" verbs (pure LLM-prose glue, never identifier names)
+    "tell", "give", "explain", "describe",
+    # Meta-vocabulary about code that's rarely part of a symbol
+    "function", "method", "class", "module", "endpoint",
+    "thing", "stuff",
+})
+
+_CAMEL_LOWER_UPPER = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_ACRONYM = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_SPLIT_SEP = re.compile(r"[_\-./\s]+")
+
+
+def _expand_identifier_token(token: str) -> list[str]:
+    """Expand 'SalesRevenue' -> ['Sales', 'Revenue'] and
+    'sales_revenue_page' -> ['sales', 'revenue', 'page'] and
+    'APIClient' -> ['API', 'Client'] and 'getXMLParser' -> ['get', 'XML', 'Parser'].
+
+    Used to give the tokenizer a fighting chance at matching across
+    naming conventions: a query mentioning 'SalesRevenue' should match
+    snake_cased SALES_REVENUE_* constants, and vice versa.
+    """
+    parts = [p for p in _SPLIT_SEP.split(token) if p]
+    out: list[str] = []
+    for p in parts:
+        s = _CAMEL_LOWER_UPPER.sub(r"\1 \2", p)
+        s = _CAMEL_ACRONYM.sub(r"\1 \2", s)
+        out.extend(s.split())
+    return out
+
+
+def _tokenize_search_query(query: str) -> tuple[list[str], bool]:
+    """Return (tokens, include_tests).
+
+    tokens are lowercased, deduped, stopword-filtered, with the original
+    words AND their camel/snake/kebab-split components kept. Empty list
+    only if the entire query is stopwords or punctuation.
+    include_tests is True when the user explicitly mentioned tests.
+    """
+    raw_words = query.split()
+    include_tests = any(w.lower() == "test" or "test" in w.lower().split("_")
+                        for w in raw_words)
+    seen: set[str] = set()
+    out: list[str] = []
+    for word in raw_words:
+        # Try the whole word first (matches names that fuse multiple
+        # concepts: "validateEmail" matches itself).
+        candidates = [word, *_expand_identifier_token(word)]
+        for tok in candidates:
+            tl = tok.lower().strip()
+            if len(tl) < 2 or tl in seen or tl in _SEARCH_STOPWORDS:
+                continue
+            seen.add(tl)
+            out.append(tl)
+    return out, include_tests
 
 
 async def upsert_node(
@@ -116,61 +204,90 @@ async def search_nodes(
     query: str,
     kinds: list[str] | None = None,
     languages: list[str] | None = None,
-    limit: int = 20,
+    limit: int = 5,
 ) -> list[dict]:
-    """Search nodes by name or fq_name pattern.
+    """Token-aware ranked symbol search.
 
-    - Excludes external nodes (no useful content)
-    - Excludes test nodes by default (unless query mentions "test")
-    - Splits multi-word queries so each word is matched independently
-    - Filters common stop-words to reduce noise
-    - Ranks results: name match > fq_name match > file_path match
+    Default limit is 5 (was 20). With OR-tokenization + ranking, the top-5
+    answers the question in most cases; returning 20 candidates makes the
+    model spend extra reasoning tokens evaluating low-quality matches and
+    triggers more follow-up tool calls — net regression on cost. If the
+    caller really wants a wider view, pass `limit=20` explicitly.
+
+    Behavior:
+      - The query is tokenized (whitespace + camelCase + snake_case +
+        kebab-case) and stopwords are dropped. So "SalesRevenue overview
+        performance" yields tokens [salesrevenue, sales, revenue, overview,
+        performance]; "salesApi revenuePerformance api call" yields
+        [salesapi, sales, revenueperformance, revenue, performance].
+      - Any single token matching the symbol's name/fq_name/file_path
+        qualifies the row (OR semantics — previously AND, which made
+        multi-word queries return nothing).
+      - Each row is scored as a weighted sum: name match × 4, fq_name × 2,
+        file_path × 1 per matching token, plus +10 if the whole query
+        appears as a substring of the name (catches exact symbol typos
+        like 'UserService' → UserService directly).
+      - Results are ranked by score, then by kind/name for stability.
+      - Excludes external nodes always; excludes test nodes unless the
+        query mentions "test".
+
+    Returns each row with an extra `_score` field. Consumers ignore it
+    (search formatter doesn't render it) but downstream code may
+    inspect it for diagnostics.
     """
-    words = query.split()
+    tokens, include_tests = _tokenize_search_query(query)
 
-    # Filter out common stop-words that pollute search results
-    stop_words = {
-        "a", "an", "the", "of", "in", "for", "and", "or", "is", "to",
-        "api", "endpoint", "get", "show", "find", "how", "what", "does",
-        "me", "all", "this", "that", "with",
-    }
-    filtered = [w for w in words if w.lower() not in stop_words]
-    if not filtered:
-        filtered = words  # fall back to original if all filtered out
+    # Empty after stopword filtering — fall back to substring match on the
+    # whole trimmed query so a query of just stopwords still returns
+    # something useful instead of crashing.
+    if not tokens:
+        fallback = query.strip().lower()
+        if fallback:
+            tokens = [fallback]
+        else:
+            return []
 
-    include_tests = any(w.lower() == "test" for w in words)
+    NAME_W, FQ_W, FILE_W = 4, 2, 1
 
-    if len(filtered) <= 1:
-        term = filtered[0]
-        sql = (
-            "SELECT * FROM nodes WHERE repo_id = ? "
-            "AND kind != 'external' "
-            "AND (name LIKE ? COLLATE NOCASE "
+    score_parts: list[str] = []
+    where_parts: list[str] = []
+    score_params: list = []
+    where_params: list = [repo_id]
+
+    for tok in tokens:
+        pat = f"%{tok}%"
+        score_parts.append(
+            f"(CASE WHEN name LIKE ? COLLATE NOCASE THEN {NAME_W} ELSE 0 END) + "
+            f"(CASE WHEN fq_name LIKE ? COLLATE NOCASE THEN {FQ_W} ELSE 0 END) + "
+            f"(CASE WHEN file_path LIKE ? COLLATE NOCASE THEN {FILE_W} ELSE 0 END)"
+        )
+        score_params.extend([pat, pat, pat])
+        where_parts.append(
+            "name LIKE ? COLLATE NOCASE "
             "OR fq_name LIKE ? COLLATE NOCASE "
-            "OR file_path LIKE ? COLLATE NOCASE "
-            "OR metadata LIKE ? COLLATE NOCASE)"
+            "OR file_path LIKE ? COLLATE NOCASE"
         )
-        pattern = f"%{term}%"
-        params: list = [repo_id, pattern, pattern, pattern, pattern]
-    else:
-        word_clauses = []
-        params = [repo_id]
-        for w in filtered:
-            pattern = f"%{w}%"
-            word_clauses.append(
-                "(name LIKE ? COLLATE NOCASE "
-                "OR fq_name LIKE ? COLLATE NOCASE "
-                "OR file_path LIKE ? COLLATE NOCASE "
-                "OR metadata LIKE ? COLLATE NOCASE)"
-            )
-            params.extend([pattern, pattern, pattern, pattern])
-        sql = (
-            "SELECT * FROM nodes WHERE repo_id = ? "
-            "AND kind != 'external' AND "
-            + " AND ".join(word_clauses)
-        )
+        where_params.extend([pat, pat, pat])
 
-    # Exclude test nodes unless query explicitly mentions tests
+    # Whole-query bonus: someone typed the exact symbol name and we want
+    # it floated to the top regardless of token-count ties.
+    full = query.strip()
+    full_l = full.lower()
+    if full and full_l not in tokens:
+        score_parts.append(
+            "(CASE WHEN name LIKE ? COLLATE NOCASE THEN 10 ELSE 0 END)"
+        )
+        score_params.append(f"%{full}%")
+
+    score_expr = " + ".join(score_parts)
+    where_or = " OR ".join(f"({wp})" for wp in where_parts)
+
+    sql = (
+        f"SELECT *, ({score_expr}) AS _score FROM nodes "
+        f"WHERE repo_id = ? AND kind != 'external' AND ({where_or})"
+    )
+    params: list = score_params + where_params
+
     if not include_tests:
         sql += " AND is_test = 0"
 
@@ -184,16 +301,7 @@ async def search_nodes(
         sql += f" AND language IN ({placeholders})"
         params.extend(languages)
 
-    # Rank: name match first, then fq_name, then file_path only
-    first_term = filtered[0]
-    sql += (
-        " ORDER BY "
-        "CASE WHEN name LIKE ? COLLATE NOCASE THEN 0 ELSE 1 END, "
-        "kind, name"
-    )
-    params.append(f"%{first_term}%")
-
-    sql += " LIMIT ?"
+    sql += " ORDER BY _score DESC, kind, name LIMIT ?"
     params.append(limit)
 
     return await db.fetchall(sql, tuple(params))

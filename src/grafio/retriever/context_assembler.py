@@ -20,19 +20,29 @@ async def load_snippet(
     start_line: int,
     end_line: int,
     root_path: Path,
-    context_lines: int = 3,
+    context_lines: int = 0,
+    line_numbers: bool = False,
 ) -> str:
-    """Load code snippet from file with optional context lines."""
+    """Load code snippet from file.
+
+    Defaults are tuned for token economy:
+      - context_lines=0: return only the symbol's exact range. The caller's
+        formatter already prints "file:start-end", so the model doesn't need
+        extra padding lines to know where the snippet lives.
+      - line_numbers=False: skip the "   42 | " gutter. Adds 7-8 chars per
+        line — ~320 tokens on a typical 8-node bundle — for information
+        already in the header. Opt in only when the caller needs absolute
+        line refs inside the body (legacy callers / tests).
+    """
     full_path = root_path / file_path
     if not full_path.exists():
         return ""
     lines = full_path.read_text(errors="replace").splitlines()
     start = max(0, start_line - 1 - context_lines)
     end = min(len(lines), end_line + context_lines)
-    snippet_lines: list[str] = []
-    for i in range(start, end):
-        snippet_lines.append(f"{i + 1:4d} | {lines[i]}")
-    return "\n".join(snippet_lines)
+    if line_numbers:
+        return "\n".join(f"{i + 1:4d} | {lines[i]}" for i in range(start, end))
+    return "\n".join(lines[start:end])
 
 
 async def assemble_context(
@@ -44,10 +54,16 @@ async def assemble_context(
     max_tokens: int = 8000,
     max_nodes: int = 25,
     detail: str = "code",
+    enrich_siblings: bool = False,
 ) -> dict:
     """Assemble a context bundle from scored candidates, respecting token budget.
 
     detail: "code" returns full code snippets, "signatures" returns only signatures.
+    enrich_siblings: opt-in. When True AND the anchor is a method AND <30% of the
+        budget is spent, fill remaining budget with sibling methods from the same
+        class (signature-only, max 3). Default is False — previously this fired
+        automatically and dumped up to ~1600 tokens of code the caller didn't ask
+        for, often wasting more than it saved.
     """
     signatures_only = detail == "signatures"
     bundle_nodes: list[dict] = []
@@ -132,7 +148,10 @@ async def assemble_context(
                 )
             continue
 
-        # Determine snippet strategy based on remaining budget
+        # Determine snippet strategy based on remaining budget.
+        # context_lines=0 throughout — the formatter prints "file:start-end"
+        # in the node header, so padding lines just inflate the response
+        # without adding navigational value.
         if token_budget_used < max_tokens * 2 // 3:
             # Full snippet if we have budget room
             snippet = await load_snippet(
@@ -140,17 +159,15 @@ async def assemble_context(
                 node["start_line"],
                 node["end_line"],
                 root_path,
-                context_lines=1,
             )
         elif token_budget_used < max_tokens * 9 // 10:
-            # Compact: cap at 30 lines with context
+            # Compact: cap at 30 lines
             cap = min(node["end_line"], node["start_line"] + 30)
             snippet = await load_snippet(
                 node["file_path"],
                 node["start_line"],
                 cap,
                 root_path,
-                context_lines=0,
             )
             remaining = node_lines - 30
             if remaining > 0:
@@ -190,36 +207,32 @@ async def assemble_context(
                 }
             )
 
-    # Sibling enrichment: when the graph yields thin results (< 30% of budget
-    # used), the anchor's dependencies are mostly external. Fill remaining
-    # budget with sibling methods from the same class so the user gets a
-    # complete picture of the service without needing a follow-up Read.
-    if token_budget_used < max_tokens * 3 // 10 and anchor["kind"] == "method":
+    # Sibling enrichment — OPT-IN ONLY (was the single biggest token leak).
+    # Previously fired on every method anchor with a thin graph yield and
+    # dumped up to ~1600 tokens of sibling-method bodies the caller never
+    # asked for. Now gated behind enrich_siblings=True, capped at 3 nodes,
+    # signature-only.
+    if (
+        enrich_siblings
+        and anchor["kind"] == "method"
+        and token_budget_used < max_tokens * 3 // 10
+    ):
         siblings = await db.fetchall(
             "SELECT * FROM nodes WHERE repo_id = ? AND file_path = ? "
-            "AND kind = 'method' AND id != ? ORDER BY start_line",
+            "AND kind = 'method' AND id != ? ORDER BY start_line LIMIT 3",
             (anchor["repo_id"], anchor["file_path"], anchor["id"]),
         )
         for sib in siblings:
             if sib["id"] in seen_ids:
                 continue
-            if token_budget_used >= max_tokens * 8 // 10:
-                break
             seen_ids.add(sib["id"])
-            snippet = await load_snippet(
-                sib["file_path"], sib["start_line"], sib["end_line"],
-                root_path, context_lines=0,
-            )
-            snippet_tokens = estimate_tokens(snippet)
-            if token_budget_used + snippet_tokens > max_tokens:
-                minimal = sib.get("signature") or sib["name"]
-                snippet = minimal
-                snippet_tokens = estimate_tokens(minimal)
-                if token_budget_used + snippet_tokens > max_tokens:
-                    continue
-            token_budget_used += snippet_tokens
+            sig = sib.get("signature") or sib["name"]
+            sig_tokens = estimate_tokens(sig)
+            if token_budget_used + sig_tokens > max_tokens:
+                continue
+            token_budget_used += sig_tokens
             bundle_nodes.append(
-                {**sib, "code_snippet": snippet, "relevance_score": 0.10}
+                {**sib, "code_snippet": sig, "relevance_score": 0.10}
             )
             paths.append(
                 {
@@ -239,41 +252,13 @@ async def assemble_context(
             seen_paths.add(key)
             unique_paths.append(p)
 
-    # Lightweight reverse lookup: who calls the anchor? (names only, no code)
-    callers = await db.fetchall(
-        "SELECT n.name, n.fq_name, n.kind, n.file_path, n.start_line, n.is_test "
-        "FROM edges e JOIN nodes n ON e.src_node_id = n.id "
-        "WHERE e.dst_node_id = ? AND e.kind = 'CALLS' "
-        "ORDER BY n.is_test ASC, n.name LIMIT 10",
-        (anchor["id"],),
-    )
-    prod_callers = [c for c in callers if not c.get("is_test")]
-    test_callers = [c for c in callers if c.get("is_test")]
-
-    caller_section = ""
-    if prod_callers:
-        caller_section += "\n\nCalled by (production):"
-        for c in prod_callers[:5]:
-            caller_section += f"\n- `{c['fq_name']}` in {c['file_path']}:{c['start_line']}"
-    if test_callers:
-        caller_section += f"\n\nTest coverage: {len(test_callers)} test method"
-        if len(test_callers) != 1:
-            caller_section += "s"
-        names = [c["name"] for c in test_callers[:3]]
-        caller_section += f" ({', '.join(names)}"
-        if len(test_callers) > 3:
-            caller_section += f", +{len(test_callers) - 3} more"
-        caller_section += ")"
-
-    # Generate summary
-    node_names = [n["name"] for n in bundle_nodes[:6]]
-    summary = (
-        f"The anchor is {anchor['kind']} `{anchor['fq_name']}`"
-        f" in {anchor['file_path']}. "
-        f"Context includes {len(bundle_nodes)} related symbols:"
-        f" {', '.join(node_names)}."
-        f"{caller_section}"
-    )
+    # Minimal summary — anchor fq_name only.
+    # The previous build duplicated info the formatter already prints
+    # (anchor line, node list) and re-implemented a degraded version of
+    # code_graph_impact's caller list. ~150 tokens of pure duplication per
+    # call; deleted. Callers who want callers should call code_graph_impact,
+    # which is exactly what it exists for.
+    summary = anchor["fq_name"]
 
     return {
         "nodes": bundle_nodes,

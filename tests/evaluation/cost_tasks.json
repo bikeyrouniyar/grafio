@@ -1,0 +1,119 @@
+[
+  {
+    "id": "lookup_user_service",
+    "type": "symbol_lookup",
+    "fixture": "python-sample",
+    "question": "where is UserService defined",
+    "symbol": "UserService",
+    "anchor": {"file": "app/services/user_service.py", "line": 17},
+    "native_reads": ["app/services/user_service.py:17"],
+    "expect": ["UserService"]
+  },
+  {
+    "id": "lookup_hash_password",
+    "type": "symbol_lookup",
+    "fixture": "python-sample",
+    "question": "find the _hash_password helper",
+    "symbol": "_hash_password",
+    "anchor": {"file": "app/repositories/user_repo.py", "line": 60},
+    "native_reads": ["app/repositories/user_repo.py:60"],
+    "expect": ["_hash_password"]
+  },
+  {
+    "id": "explain_create_user",
+    "type": "in_file_explain",
+    "fixture": "python-sample",
+    "question": "what does UserService.create_user do",
+    "symbol": "create_user",
+    "anchor": {"file": "app/services/user_service.py", "line": 21},
+    "native_reads": ["app/services/user_service.py:21"],
+    "expect": ["create_user"]
+  },
+  {
+    "id": "explain_promote_user",
+    "type": "in_file_explain",
+    "fixture": "python-sample",
+    "question": "explain promote_user",
+    "symbol": "promote_user",
+    "anchor": {"file": "app/services/user_service.py", "line": 45},
+    "native_reads": ["app/services/user_service.py:45"],
+    "expect": ["promote_user"]
+  },
+  {
+    "id": "impact_delete_user",
+    "type": "multi_hop_impact",
+    "fixture": "python-sample",
+    "question": "what breaks if I change UserRepository.delete",
+    "symbol": "delete",
+    "anchor": {"file": "app/repositories/user_repo.py", "line": 52},
+    "native_reads": [
+      "app/repositories/user_repo.py:52",
+      "app/services/user_service.py:37",
+      "app/routes/users.py:48"
+    ],
+    "expect": ["delete"]
+  },
+  {
+    "id": "impact_get_by_id",
+    "type": "multi_hop_impact",
+    "fixture": "python-sample",
+    "question": "callers of UserRepository.get_by_id before a rename",
+    "symbol": "get_by_id",
+    "anchor": {"file": "app/repositories/user_repo.py", "line": 32},
+    "native_reads": [
+      "app/repositories/user_repo.py:32",
+      "app/services/user_service.py:28",
+      "app/services/user_service.py:37",
+      "app/services/user_service.py:45"
+    ],
+    "expect": ["get_by_id"]
+  },
+  {
+    "id": "flow_user_creation",
+    "type": "cross_file_flow",
+    "fixture": "python-sample",
+    "question": "trace the user creation flow from route to repository",
+    "symbol": "create_user",
+    "anchor": {"file": "app/routes/users.py", "line": 13},
+    "native_reads": [
+      "app/routes/users.py:13",
+      "app/services/user_service.py:21",
+      "app/repositories/user_repo.py:15"
+    ],
+    "expect": ["create_user", "create"]
+  },
+  {
+    "id": "flow_user_delete",
+    "type": "cross_file_flow",
+    "fixture": "python-sample",
+    "question": "how does deleting a user flow through the layers",
+    "symbol": "delete_user",
+    "anchor": {"file": "app/routes/users.py", "line": 48},
+    "native_reads": [
+      "app/routes/users.py:48",
+      "app/services/user_service.py:37",
+      "app/repositories/user_repo.py:52"
+    ],
+    "expect": ["delete_user", "delete"]
+  },
+  {
+    "id": "ungraphable_auth_header",
+    "type": "ungraphable",
+    "fixture": "python-sample",
+    "question": "find the error message string for a missing auth token",
+    "grep_query": "Authorization",
+    "anchor": {"file": "app/middleware/auth.py", "line": 1},
+    "native_reads": ["app/middleware/auth.py:1"],
+    "expect": ["Authorization"]
+  },
+  {
+    "id": "ungraphable_log_format",
+    "type": "ungraphable",
+    "fixture": "python-sample",
+    "question": "what is the log message format string",
+    "grep_query": "logg",
+    "anchor": {"file": "app/utils/logger.py", "line": 1},
+    "native_reads": ["app/utils/logger.py:1"],
+    "expect": ["log"]
+  }
+]

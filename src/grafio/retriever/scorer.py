@@ -62,7 +62,16 @@ def score_candidates(
     weights: ScoringWeights,
     now: datetime | None = None,
 ) -> list[ScoredCandidate]:
-    """Score and rank candidates using hybrid signals."""
+    """Score and rank candidates using hybrid signals.
+
+    `now` defaults to the current UTC time, but it's bucketed into 7-day
+    bins for git_recency computation to keep scores stable across short
+    time windows. This matters for prompt-cache stability: without
+    bucketing, the same query produced subtly different scores each day,
+    which changed candidate ordering, which shifted bytes in the response,
+    which broke Anthropic's byte-exact prompt cache. Tests pin `now` to a
+    fixed value, so they're unaffected.
+    """
     if now is None:
         now = datetime.now(UTC)
 
@@ -79,13 +88,21 @@ def score_candidates(
         # 2. Embedding similarity
         embed_score = embedding_scores.get(node["id"], 0.0)
 
-        # 3. Git recency
+        # 3. Git recency — bucketed into 7-day bins so two queries within
+        # the same week produce identical scores even if a day boundary
+        # was crossed between them. Without bucketing, `days` increments
+        # at midnight UTC and the score shifts, ranking can change, and
+        # the formatted response bytes shift — invalidating Anthropic's
+        # prompt cache on the next turn. The signal we want (recently
+        # touched code ranks higher) is preserved; we just stop measuring
+        # it with hour-level precision.
         git_recency = 0.0
         if node.get("last_modified_at"):
             try:
                 modified = datetime.fromisoformat(node["last_modified_at"])
-                days = (now - modified).days
-                git_recency = 1.0 / (1.0 + days / 30.0)
+                raw_days = (now - modified).days
+                bucketed_days = (raw_days // 7) * 7
+                git_recency = 1.0 / (1.0 + bucketed_days / 30.0)
             except (ValueError, TypeError):
                 pass
 

@@ -38,6 +38,7 @@ class EdgeKind(StrEnum):
     HTTP_CALLS = "HTTP_CALLS"
     CO_CHANGES = "CO_CHANGES"
     TESTS = "TESTS"
+    HANDLES = "HANDLES"  # Route -> Handler function (HTTP endpoint binding)
 
 
 class Confidence(StrEnum):

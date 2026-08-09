@@ -84,7 +84,7 @@ class Retriever:
                 max_candidates=80,
                 include_tests=include_tests,
             )
-            reverse = await traverse_reverse(
+            reverse, _ = await traverse_reverse(
                 self.db, request.repo_id, anchor["id"], max_depth=3
             )
             candidates = forward + reverse
@@ -187,7 +187,7 @@ class Retriever:
             raise ValueError("Target node not found")
 
         # Reverse traversal to find dependents
-        candidates = await traverse_reverse(
+        candidates, truncated = await traverse_reverse(
             self.db, request.repo_id, target["id"], max_depth=request.depth
         )
 
@@ -201,9 +201,56 @@ class Retriever:
                 end_line=c.node["end_line"],
                 impact_type=c.path[-1][0] if c.path else "unknown",
                 distance=c.distance,
+                confidence=c.max_edge_confidence,
             )
             for c in candidates
         ]
+
+        # Route enrichment — for every node in {target} ∪ impacted, fetch any
+        # ROUTE node that HANDLES it. Surfaces affected HTTP endpoints even at
+        # depth=1 where the BFS hasn't yet reached the route layer.
+        handler_ids = [target["id"], *(n.node_id for n in impacted)]
+        if handler_ids:
+            placeholders = ",".join("?" * len(handler_ids))
+            route_rows = await self.db.fetchall(
+                f"""SELECT n.*, e.dst_node_id AS handler_id
+                    FROM edges e
+                    JOIN nodes n ON n.id = e.src_node_id
+                    WHERE e.repo_id = ? AND e.kind = 'HANDLES'
+                      AND e.dst_node_id IN ({placeholders})
+                      AND n.kind = 'route'""",
+                (request.repo_id, *handler_ids),
+            )
+            seen_route_ids = {n.node_id for n in impacted}
+            for row in route_rows:
+                if row["id"] in seen_route_ids:
+                    continue
+                seen_route_ids.add(row["id"])
+                # Distance: 1 if the route directly handles the target,
+                # otherwise the handler's distance + 1.
+                if row["handler_id"] == target["id"]:
+                    dist = 1
+                else:
+                    handler_match = next(
+                        (n for n in impacted if n.node_id == row["handler_id"]),
+                        None,
+                    )
+                    dist = (handler_match.distance if handler_match else 1) + 1
+                impacted.append(
+                    ImpactedNode(
+                        node_id=row["id"],
+                        kind=row["kind"],
+                        fq_name=row["fq_name"],
+                        file_path=row["file_path"],
+                        start_line=row["start_line"],
+                        end_line=row["end_line"],
+                        impact_type="HANDLES",
+                        distance=dist,
+                        # HANDLES edges are structural route bindings, not
+                        # name-match guesses — always high confidence.
+                        confidence="high",
+                    )
+                )
 
         impact_paths = [
             RelationshipPath(
@@ -234,4 +281,5 @@ class Retriever:
             impacted_nodes=impacted,
             impact_paths=impact_paths,
             summary=summary,
+            truncated=truncated,
         )

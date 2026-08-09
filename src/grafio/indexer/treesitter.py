@@ -52,9 +52,27 @@ class TreeSitterParser:
     def __init__(self, languages: list[LangEnum] | None = None):
         self._parsers: dict[LangEnum, Parser] = {}
         self._extractors: dict[LangEnum, LanguageExtractor] = {}
+        # TypeScript needs two parsers — one for `.ts` (no JSX) and one for
+        # `.tsx` (TS + JSX). Parsing a .tsx file with the plain TS parser
+        # produces a malformed tree (silently — tree-sitter is error-tolerant)
+        # in which every `function`-keyword declaration whose body returns JSX
+        # — i.e. every React component — is dropped. parse_file() picks the
+        # correct parser based on the file's extension.
+        self._ts_parsers: dict[str, Parser] = {}
 
         for lang in languages or list(_LANGUAGE_MODULES.keys()):
-            if lang in _LANGUAGE_MODULES:
+            if lang == LangEnum.TYPESCRIPT:
+                self._ts_parsers["ts"] = Parser(
+                    TSLanguage(tree_sitter_typescript.language_typescript())
+                )
+                self._ts_parsers["tsx"] = Parser(
+                    TSLanguage(tree_sitter_typescript.language_tsx())
+                )
+                # Default _parsers entry for any TS-language call that doesn't
+                # provide a discriminating file extension. Falls back to .ts.
+                self._parsers[lang] = self._ts_parsers["ts"]
+                self._extractors[lang] = _EXTRACTORS[lang]()
+            elif lang in _LANGUAGE_MODULES:
                 parser = Parser(TSLanguage(_LANGUAGE_MODULES[lang]))
                 self._parsers[lang] = parser
                 self._extractors[lang] = _EXTRACTORS[lang]()
@@ -69,7 +87,7 @@ class TreeSitterParser:
             language: The language to parse.
             rel_path: Relative path to use in FQ names. Falls back to str(file_path).
         """
-        parser = self._parsers.get(language)
+        parser = self._select_parser(language, file_path)
         extractor = self._extractors.get(language)
         if not parser or not extractor:
             return None
@@ -89,3 +107,11 @@ class TreeSitterParser:
             nodes=nodes,
             edges=edges,
         )
+
+    def _select_parser(self, language: LangEnum, file_path: Path) -> Parser | None:
+        """Pick the right parser for this file. Only meaningful for TypeScript,
+        which has two grammars (.ts vs .tsx)."""
+        if language == LangEnum.TYPESCRIPT and self._ts_parsers:
+            ext = str(file_path).rsplit(".", 1)[-1].lower()
+            return self._ts_parsers.get(ext, self._ts_parsers.get("ts"))
+        return self._parsers.get(language)

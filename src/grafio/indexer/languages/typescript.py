@@ -521,7 +521,11 @@ class TypeScriptExtractor(LanguageExtractor):
         edges: list[ExtractedEdge],
         imported_names: set[str] | None = None,
     ) -> None:
-        """Recursively find call_expression and new_expression in a subtree."""
+        """Recursively find call_expression, new_expression, and JSX component
+        usage in a subtree. JSX usage matters because in React/TS code the
+        relationship "function A renders Component B" is the structural
+        equivalent of a call — without these edges, impact analysis misses
+        every component-mounts-component dependency."""
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
             if func_node:
@@ -557,6 +561,35 @@ class TypeScriptExtractor(LanguageExtractor):
                             confidence=Confidence.MEDIUM,
                         )
                     )
+        elif node.type in ("jsx_opening_element", "jsx_self_closing_element"):
+            # `<Foo />` and `<Foo>...</Foo>` — emit a CALLS edge from the
+            # surrounding function to the component. Skip lowercase names
+            # (intrinsic HTML elements like `<div>`, `<span>`) — these are
+            # not symbols we index. Member expressions (`<Foo.Bar />`) are
+            # handled by passing the leftmost root identifier as the receiver.
+            name_node = node.child_by_field_name("name")
+            if name_node:
+                full_name = self._get_text(name_node, source)
+                # For `<Foo.Bar />`, the dotted name is the dst; the leftmost
+                # identifier is the receiver and the last is the component.
+                parts = full_name.rsplit(".", 1)
+                if len(parts) == 2:
+                    receiver, component_name = parts
+                else:
+                    receiver, component_name = None, parts[0]
+                # React convention: components are PascalCase; lowercase is
+                # an intrinsic element (div, span, button, ...).
+                if component_name and component_name[0].isupper():
+                    if self.should_extract_call(receiver, component_name, imported_names):
+                        edges.append(
+                            ExtractedEdge(
+                                src_fq_name=caller_fq,
+                                dst_fq_name=full_name,
+                                dst_name=component_name,
+                                kind=EdgeKind.CALLS,
+                                confidence=Confidence.MEDIUM,
+                            )
+                        )
 
         for child in node.children:
             self._extract_calls(child, source, caller_fq, edges, imported_names)

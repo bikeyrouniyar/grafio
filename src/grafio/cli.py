@@ -122,6 +122,87 @@ async def _show_stats(repo_id: str):
 
 
 @app.command()
+def narrate(
+    repo_id: str = typer.Option(..., help="Repository identifier"),
+    root: Path | None = typer.Option(
+        None,
+        help="Repo root (defaults to the path the repo was indexed at).",
+    ),
+    out: Path | None = typer.Option(
+        None,
+        help="Output path (default: <root>/GRAFIO_MAP.md). Use a distinct "
+        "filename from CLAUDE.md so we don't clobber any existing project "
+        "instructions; reference it from your CLAUDE.md if desired.",
+    ),
+    max_tokens: int = typer.Option(
+        4000,
+        help="Approximate target size. Optional sections (permissions, key "
+        "types, layers) drop in priority order if we exceed this.",
+    ),
+):
+    """Auto-generate an architectural map of an indexed repo.
+
+    The output is a markdown file designed to be loaded into Claude Code's
+    session system prompt (via CLAUDE.md or an @-imported file). Once
+    cached at session start, it's read free on every subsequent turn —
+    most "how does X work" questions get answered without any tool call,
+    bypassing the per-turn cache_creation premium that makes per-question
+    tool calls expensive.
+
+    Re-run this whenever the repo's structure changes meaningfully
+    (added routes, new layers, big refactor). Re-running is cheap and
+    idempotent.
+    """
+    import asyncio
+
+    asyncio.run(_run_narrate(repo_id, root, out, max_tokens))
+
+
+async def _run_narrate(
+    repo_id: str,
+    root: Path | None,
+    out_path: Path | None,
+    max_tokens: int,
+) -> None:
+    from .config import load_config
+    from .db.connection import Database
+    from .narrate import generate_claude_md
+
+    config = load_config()
+    db = Database(config.server.db_path)
+    await db.connect()
+    try:
+        if root is None:
+            row = await db.fetchone(
+                "SELECT root_path FROM repositories WHERE id = ?", (repo_id,)
+            )
+            if not row:
+                typer.echo(
+                    f"Repo '{repo_id}' is not indexed. Run "
+                    f"`grafio index --repo-id {repo_id} --root <path>` first."
+                )
+                raise typer.Exit(1)
+            root = Path(row["root_path"])
+
+        try:
+            content = await generate_claude_md(db, repo_id, root, max_tokens=max_tokens)
+        except RuntimeError as e:
+            typer.echo(f"error: {e}")
+            raise typer.Exit(1) from None
+
+        target = out_path or (root / "GRAFIO_MAP.md")
+        target.write_text(content)
+        chars = len(content)
+        est_tok = chars // 4
+        typer.echo(
+            f"Wrote {target} — {chars} chars (~{est_tok} tok). "
+            f"Reference this from your CLAUDE.md to load it into Claude Code sessions."
+        )
+    finally:
+        await db.close()
+
+
+@app.command()
 def serve(
     host: str = typer.Option("127.0.0.1", help="Bind host"),
     port: int = typer.Option(9742, help="Bind port"),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 from grafio.models import (
@@ -17,6 +18,49 @@ if TYPE_CHECKING:
     from tree_sitter import Node, Tree
 
 
+_HTTP_VERB_DECORATORS = {"get", "post", "put", "delete", "patch", "head", "options"}
+_ROUTE_PATH_RE = re.compile(r'["\']([^"\']+)["\']')
+_FLASK_METHODS_RE = re.compile(r'methods\s*=\s*\[([^\]]+)\]')
+
+
+def _parse_route_decorator(dec_text: str) -> list[tuple[str, str]]:
+    """Return list of (METHOD, path) if `dec_text` is a route decorator, else [].
+
+    Handles:
+      - FastAPI / Express-style: `router.get("/foo")`, `app.post("/foo", ...)`
+      - Flask-style: `bp.route("/foo", methods=["GET", "POST"])` → multiple entries
+      - Spring-style mention also possible but kept Python-only here.
+    """
+    if "(" not in dec_text:
+        return []
+    name, _, args = dec_text.partition("(")
+    args = args.rstrip(") \t\n")
+    parts = name.rsplit(".", 1)
+    if len(parts) != 2:
+        return []
+    method = parts[1].lower()
+
+    path_match = _ROUTE_PATH_RE.search(args)
+    if not path_match:
+        return []
+    path = path_match.group(1)
+    if not path.startswith("/"):
+        return []  # not a URL path
+
+    if method in _HTTP_VERB_DECORATORS:
+        return [(method.upper(), path)]
+
+    if method == "route":
+        methods_match = _FLASK_METHODS_RE.search(args)
+        if methods_match:
+            verbs = re.findall(r'["\']([A-Za-z]+)["\']', methods_match.group(1))
+            if verbs:
+                return [(v.upper(), path) for v in verbs]
+        return [("GET", path)]
+
+    return []
+
+
 class PythonExtractor(LanguageExtractor):
     """Extracts nodes and edges from Python source files."""
 
@@ -28,16 +72,25 @@ class PythonExtractor(LanguageExtractor):
     ) -> tuple[list[ExtractedNode], list[ExtractedEdge]]:
         nodes: list[ExtractedNode] = []
         edges: list[ExtractedEdge] = []
-        imported_names = self._collect_imports(tree.root_node, source)
+        imported_names, alias_map = self._collect_imports(tree.root_node, source)
         self._walk(
             tree.root_node, source, file_path, nodes, edges,
             parent_fq=None, imported_names=imported_names,
+            alias_map=alias_map,
         )
         return nodes, edges
 
-    def _collect_imports(self, root: Node, source: bytes) -> set[str]:
-        """Collect all imported names in a file for call filtering."""
+    def _collect_imports(self, root: Node, source: bytes) -> tuple[set[str], dict[str, str]]:
+        """Collect imported names + alias→original-name map.
+
+        Without the alias map, calls written through `from m import f as g`
+        emit CALLS edges to `g`, which the resolver can't find — leaving the
+        original `f` looking uncalled. Tracking the rewrite preserves the real
+        call graph (and lets impact_analysis surface the routes that handle
+        functions imported under aliases).
+        """
         names: set[str] = set()
+        alias_map: dict[str, str] = {}  # alias → original simple name
         for child in root.children:
             if child.type == "import_statement":
                 for sub in child.named_children:
@@ -47,7 +100,13 @@ class PythonExtractor(LanguageExtractor):
                     elif sub.type == "aliased_import":
                         alias = sub.child_by_field_name("alias")
                         name_node = sub.child_by_field_name("name")
-                        if alias:
+                        if alias and name_node:
+                            alias_text = self._get_text(alias, source)
+                            orig = self._get_text(name_node, source).rsplit(".", 1)[-1]
+                            names.add(alias_text)
+                            if alias_text != orig:
+                                alias_map[alias_text] = orig
+                        elif alias:
                             names.add(self._get_text(alias, source))
                         elif name_node:
                             mod = self._get_text(name_node, source)
@@ -60,11 +119,17 @@ class PythonExtractor(LanguageExtractor):
                     elif sub.type == "aliased_import":
                         alias = sub.child_by_field_name("alias")
                         name_node = sub.child_by_field_name("name")
-                        if alias:
+                        if alias and name_node:
+                            alias_text = self._get_text(alias, source)
+                            orig = self._get_text(name_node, source).rsplit(".", 1)[-1]
+                            names.add(alias_text)
+                            if alias_text != orig:
+                                alias_map[alias_text] = orig
+                        elif alias:
                             names.add(self._get_text(alias, source))
                         elif name_node:
                             names.add(self._get_text(name_node, source))
-        return names
+        return names, alias_map
 
     def _walk(
         self,
@@ -75,20 +140,21 @@ class PythonExtractor(LanguageExtractor):
         edges: list[ExtractedEdge],
         parent_fq: str | None,
         imported_names: set[str] | None = None,
+        alias_map: dict[str, str] | None = None,
     ) -> None:
         if node.type == "class_definition":
-            self._extract_class(node, source, file_path, nodes, edges, parent_fq, imported_names)
+            self._extract_class(node, source, file_path, nodes, edges, parent_fq, imported_names, alias_map)
         elif node.type == "function_definition":
-            self._extract_function(node, source, file_path, nodes, edges, parent_fq, imported_names)
+            self._extract_function(node, source, file_path, nodes, edges, parent_fq, imported_names, alias_map)
         elif node.type in ("import_statement", "import_from_statement"):
             self._extract_import(node, source, file_path, edges)
         elif node.type == "decorated_definition":
             self._extract_decorated(
-                node, source, file_path, nodes, edges, parent_fq, imported_names,
+                node, source, file_path, nodes, edges, parent_fq, imported_names, alias_map,
             )
         else:
             for child in node.named_children:
-                self._walk(child, source, file_path, nodes, edges, parent_fq, imported_names)
+                self._walk(child, source, file_path, nodes, edges, parent_fq, imported_names, alias_map)
 
     # ---- Node extractors ----
 
@@ -101,6 +167,7 @@ class PythonExtractor(LanguageExtractor):
         edges: list[ExtractedEdge],
         parent_fq: str | None,
         imported_names: set[str] | None = None,
+        alias_map: dict[str, str] | None = None,
     ) -> None:
         name_node = node.child_by_field_name("name")
         if not name_node:
@@ -154,7 +221,7 @@ class PythonExtractor(LanguageExtractor):
             for child in body.named_children:
                 if child.type == "function_definition":
                     self._extract_function(
-                        child, source, file_path, nodes, edges, fq_name, imported_names,
+                        child, source, file_path, nodes, edges, fq_name, imported_names, alias_map,
                     )
                     if nodes:
                         edges.append(
@@ -168,7 +235,7 @@ class PythonExtractor(LanguageExtractor):
                         )
                 elif child.type == "decorated_definition":
                     self._extract_decorated(
-                        child, source, file_path, nodes, edges, fq_name, imported_names,
+                        child, source, file_path, nodes, edges, fq_name, imported_names, alias_map,
                     )
                     # OWNS edge for the inner definition
                     if nodes and nodes[-1].fq_name.startswith(fq_name):
@@ -191,6 +258,7 @@ class PythonExtractor(LanguageExtractor):
         edges: list[ExtractedEdge],
         parent_fq: str | None,
         imported_names: set[str] | None = None,
+        alias_map: dict[str, str] | None = None,
     ) -> None:
         name_node = node.child_by_field_name("name")
         if not name_node:
@@ -251,7 +319,7 @@ class PythonExtractor(LanguageExtractor):
         # Extract calls within the body
         body = node.child_by_field_name("body")
         if body:
-            self._extract_calls(body, source, fq_name, edges, imported_names)
+            self._extract_calls(body, source, fq_name, edges, imported_names, alias_map)
 
     def _extract_decorated(
         self,
@@ -262,9 +330,17 @@ class PythonExtractor(LanguageExtractor):
         edges: list[ExtractedEdge],
         parent_fq: str | None,
         imported_names: set[str] | None = None,
+        alias_map: dict[str, str] | None = None,
     ) -> None:
-        """Handle decorated_definition: extract decorators + inner definition."""
+        """Handle decorated_definition: extract decorators + inner definition.
+
+        Route decorators (`@router.get("/path")`, `@bp.route(...)`) additionally
+        emit ROUTE nodes with HANDLES edges so that impact analysis on a
+        downstream service helper surfaces the affected HTTP endpoints
+        without grep + manual prefix lookup.
+        """
         decorators: list[str] = []
+        route_specs: list[tuple[str, str, int]] = []  # (METHOD, path, line)
         definition: Node | None = None
 
         for child in node.named_children:
@@ -272,12 +348,20 @@ class PythonExtractor(LanguageExtractor):
                 dec_text = self._get_text(child, source).lstrip("@").strip()
                 dec_name = dec_text[: dec_text.index("(")] if "(" in dec_text else dec_text
                 decorators.append(dec_name)
+                for method, path in _parse_route_decorator(dec_text):
+                    route_specs.append((method, path, self._line(child)))
             elif child.type in ("function_definition", "class_definition"):
                 definition = child
 
         if definition:
             before = len(nodes)
-            self._walk(definition, source, file_path, nodes, edges, parent_fq, imported_names)
+            self._walk(definition, source, file_path, nodes, edges, parent_fq, imported_names, alias_map)
+
+            # Identify the principal handler (first function/method added by walking).
+            handler: ExtractedNode | None = next(
+                (n for n in nodes[before:] if n.kind in (NodeKind.FUNCTION, NodeKind.METHOD)),
+                None,
+            )
 
             # Add DECORATES edges for newly added nodes
             for n in nodes[before:]:
@@ -288,6 +372,34 @@ class PythonExtractor(LanguageExtractor):
                             dst_fq_name=n.fq_name,
                             dst_name=dec_name,
                             kind=EdgeKind.DECORATES,
+                            confidence=Confidence.HIGH,
+                        )
+                    )
+
+            # Emit Route nodes + HANDLES edges to the handler.
+            if handler and route_specs:
+                for method, path, dec_line in route_specs:
+                    route_fq = f"{file_path}:route:{method}:{path}"
+                    route_node = ExtractedNode(
+                        kind=NodeKind.ROUTE,
+                        name=f"{method} {path}",
+                        fq_name=route_fq,
+                        start_line=dec_line,
+                        end_line=dec_line,
+                        signature=f"{method} {path}",
+                        metadata={
+                            "method": method,
+                            "path": path,
+                            "handler": handler.fq_name,
+                        },
+                    )
+                    nodes.append(route_node)
+                    edges.append(
+                        ExtractedEdge(
+                            src_fq_name=route_fq,
+                            dst_fq_name=handler.fq_name,
+                            dst_name=handler.name,
+                            kind=EdgeKind.HANDLES,
                             confidence=Confidence.HIGH,
                         )
                     )
@@ -366,6 +478,7 @@ class PythonExtractor(LanguageExtractor):
         caller_fq: str,
         edges: list[ExtractedEdge],
         imported_names: set[str] | None = None,
+        alias_map: dict[str, str] | None = None,
     ) -> None:
         if node.type == "call":
             func_node = node.child_by_field_name("function")
@@ -378,15 +491,32 @@ class PythonExtractor(LanguageExtractor):
                     receiver, method_name = None, parts[0]
 
                 if self.should_extract_call(receiver, method_name, imported_names):
-                    edges.append(
-                        ExtractedEdge(
-                            src_fq_name=caller_fq,
-                            dst_fq_name=callee,
-                            dst_name=method_name,
-                            kind=EdgeKind.CALLS,
-                            confidence=Confidence.MEDIUM,
+                    # Rewrite alias-imported callees back to their original
+                    # name so the resolver can find the real function node.
+                    # Without this, `from m import f as g; g()` produces a
+                    # CALLS edge to "g" which never resolves, leaving `f`
+                    # looking uncalled in impact analysis.
+                    if alias_map and receiver is None and method_name in alias_map:
+                        original = alias_map[method_name]
+                        edges.append(
+                            ExtractedEdge(
+                                src_fq_name=caller_fq,
+                                dst_fq_name=original,
+                                dst_name=original,
+                                kind=EdgeKind.CALLS,
+                                confidence=Confidence.MEDIUM,
+                            )
                         )
-                    )
+                    else:
+                        edges.append(
+                            ExtractedEdge(
+                                src_fq_name=caller_fq,
+                                dst_fq_name=callee,
+                                dst_name=method_name,
+                                kind=EdgeKind.CALLS,
+                                confidence=Confidence.MEDIUM,
+                            )
+                        )
         elif node.type == "raise_statement":
             # Extract THROWS edges
             for child in node.named_children:
@@ -405,7 +535,7 @@ class PythonExtractor(LanguageExtractor):
                         )
 
         for child in node.children:
-            self._extract_calls(child, source, caller_fq, edges, imported_names)
+            self._extract_calls(child, source, caller_fq, edges, imported_names, alias_map)
 
     # ---- Helpers ----
 

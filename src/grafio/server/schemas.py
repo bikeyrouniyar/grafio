@@ -104,6 +104,10 @@ class ImpactedNode(BaseModel):
     end_line: int
     impact_type: str
     distance: int
+    # Confidence of the weakest edge on the path that surfaced this node.
+    # "low" means the edge came from name-matching (a guess), not a resolved
+    # reference — the model should verify these with Grep before trusting them.
+    confidence: str = "high"
 
 
 class ImpactAnalysisResponse(BaseModel):
@@ -111,6 +115,9 @@ class ImpactAnalysisResponse(BaseModel):
     impacted_nodes: list[ImpactedNode]
     impact_paths: list[RelationshipPath]
     summary: str
+    # Number of callers dropped because the reverse-traversal cap was hit.
+    # Non-zero means the target is high-fan-in and the list is partial.
+    truncated: int = 0
 
 
 # --- Indexing ---
@@ -179,7 +186,10 @@ class GraphSearchRequest(BaseModel):
     query: str
     kinds: list[str] | None = None
     languages: list[str] | None = None
-    limit: int = 20
+    # Default 5 (was 20). With OR-tokenization the top-5 answers most
+    # questions; returning 20 candidates inflated downstream costs by
+    # ~2-3× on real workloads. Override explicitly when you need more.
+    limit: int = 5
 
 
 # --- Feedback ---

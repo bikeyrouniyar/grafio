@@ -46,7 +46,9 @@ def test_impact_analysis_request():
 
 def test_graph_search_request():
     req = GraphSearchRequest(repo_id="r1", query="UserService")
-    assert req.limit == 20
+    # Default lowered from 20 → 5 (see GraphSearchRequest): top-5 answers most
+    # queries and avoids the ~2-3× downstream cost of 20 candidates.
+    assert req.limit == 5
     assert req.kinds is None
 
 
